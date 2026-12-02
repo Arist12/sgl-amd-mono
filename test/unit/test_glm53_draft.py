@@ -83,8 +83,16 @@ def _draft(lm, rejection_sampling=False, max_extend=8, max_decode=4, draft_token
         return mtp._Draft(lm, None, ops, {}, {}, torch.zeros(1), torch.zeros(1), 9999)
 
 
-def _step(mode, R, rows, *, hidden=True, seed=True, greedy=True, dtype=None):
+def _step(
+    mode, R, rows, *, hidden=True, seed=True, greedy=True, dtype=None, facts=True
+):
     hs = torch.zeros(rows, HIDDEN, dtype=dtype or torch.bfloat16) if hidden else None
+    # SGLang before sgl-project/sglang#53649 has is_all_greedy, not facts
+    sampling_info = (
+        SimpleNamespace(facts=SimpleNamespace(all_greedy=greedy))
+        if facts
+        else SimpleNamespace(is_all_greedy=greedy)
+    )
     return SimpleNamespace(
         forward_mode=ForwardMode[mode],
         batch_size=R,
@@ -96,7 +104,7 @@ def _step(mode, R, rows, *, hidden=True, seed=True, greedy=True, dtype=None):
             ),
         ),
         reuse_dsa_topk_indices=seed,
-        sampling_info=SimpleNamespace(is_all_greedy=greedy),
+        sampling_info=sampling_info,
     )
 
 
@@ -185,14 +193,15 @@ def test_a_draft_extend_between_kernel_widths_launches_at_the_next_width():
     assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
 
 
-def test_a_sampled_draft_decode_runs_the_standard_path():
+@pytest.mark.parametrize("facts", [True, False], ids=["facts", "is_all_greedy"])
+def test_a_sampled_draft_decode_runs_the_standard_path(facts):
     # under rejection sampling a batch that is not all greedy samples its draft
     # decode proposal; the draft extend's proposal is SGLang's on the tail's logits
     lm, _, launched = _wrapped(rejection_sampling=True)
     for mode, R, rows in (("DECODE", 2, 2), ("DRAFT_EXTEND_V2", 2, 8)):
-        fb = _step(mode, R, rows, greedy=False)
+        fb = _step(mode, R, rows, greedy=False, facts=facts)
         lm.forward(fb.input_ids, "p", fb)
-    fb = _step("DECODE", 2, 2)
+    fb = _step("DECODE", 2, 2, facts=facts)
     lm.forward(fb.input_ids, "p", fb)
     assert lm.ran == ["DECODE"]
     assert launched == [("DRAFT_EXTEND_V2", 2), ("DECODE", 2)]
