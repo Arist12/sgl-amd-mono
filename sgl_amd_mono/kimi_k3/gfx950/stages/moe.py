@@ -44,10 +44,8 @@ from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from sgl_amd_mono.common.mx import (
     FP4,
-    UNIT_SCALE,
     fp4_tile_load,
     mfma_scaled,
-    scale_index,
 )
 from sgl_amd_mono.common.ops import (
     CM_DEV,
@@ -77,6 +75,7 @@ from sgl_amd_mono.common.ops import (
     wave_sum,
     wave_umax,
     write_lane_i32,
+    xshfl,
 )
 from sgl_amd_mono.common.plan import (
     BLOCKS,
@@ -169,6 +168,7 @@ UG_GROUPS = RI // 32  # 12
 W13_K = LAT  # 3584
 W13_STEPS = W13_K // 128  # 28
 W2_STEPS = RI // 128  # 3
+assert W2_STEPS == 3  # w2_scale_words reads steps 0-1 and 2 as two words
 DOWN_TASKS = LAT // ROWS  # 224
 DOWN_BATCH = 5  # a wave's experts whose w2 is in flight together
 MAX_U = 8 * TOPK
@@ -1131,7 +1131,8 @@ def stage_ug(c, task, ops):
     rg = ug_row_group(c, g, wave)
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = ops[: len(steps)]
-    sw = ops[len(steps) :]
+    # rg % 2's byte moved down; the MFMA's byte select picks st % 2's
+    sw = [w >> ((rg % 2) * 8) for w in ops[len(steps) :]]
     t = fx.min(lane % 16, s - 1)
     kb = lane // 16
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
@@ -1144,9 +1145,7 @@ def stage_ug(c, task, ops):
             )
         )
         sb = fx.ptr_load(c["latsc"] + (t * (LAT // 32) + st * 4 + kb))
-        # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
-        sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
-        acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+        acc = mfma_scaled(av[i], bw, acc, sw[i // 2], sb, FP4, FP4, (i % 2) * 2, 0)
     if const_expr(c["xp"] == 2):
         # loads only: keep them live
         acc = fx.Vector.from_elements(
@@ -1176,19 +1175,15 @@ def stage_ug(c, task, ops):
     v = situ_aiter(gv, uv)
     amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
     code = e8m0_roundup(amax)
-    gpu.barrier()
-    fx.ptr_store(v, c["av"] + tid)
-    gpu.barrier()
+    scale = (code << 23).bitcast(fx.Float32)
+    # columns 8 m .. 8 m + 7 -> lane 8 m's word, a byte a pair
+    b = pk_fp4_f32(fx.Int32(0), v, xshfl(v, 1), scale, 0)
+    h = b | (xshfl(b, 2) << 8)
+    pk = h | (xshfl(h, 4) << 16)
     k = fx.ptr_load(rt["kof"] + (slot * 8 + tt))
-    if live & (col < 4) & (k >= 0):
-        scale = (code << 23).bitcast(fx.Float32)
-        pk = fx.Int32(0)
-        for j in range_constexpr(4):
-            x0 = fx.ptr_load(c["av"] + (tt * 32 + col * 8 + 2 * j))
-            x1 = fx.ptr_load(c["av"] + (tt * 32 + col * 8 + 2 * j + 1))
-            pk = pk_fp4_f32(pk, x0, x1, scale, j)
+    if live & (col % 8 == 0) & (k >= 0):
         pick = tt * TOPK + k
-        c["put_words"](c["inter"], pick * 48 + g * 4 + col, [pk])
+        c["put_words"](c["inter"], pick * 48 + g * 4 + col // 8, [pk])
         if col == 0:
             c["put"](c["isc"], pick * UG_GROUPS + g, code)
     gpu.barrier()
@@ -1251,15 +1246,16 @@ def load_inter(c):
     gpu.barrier()
 
 
-def w2_scale(c, e, rgd, st, lane):
-    """The e8m0 code of w2 (row e 3584 + rgd 16 + lane % 16, K block 4 st +
-    lane / 16) in ``e8m0_shuffle``'s layout (16 codes a row)."""
-    row = e * LAT + rgd * ROWS + lane % 16
-    idx = scale_index(row, st * 4 + lane // 16, 16)
-    w = fx.Int32(
-        bo.buffer_load(rsrc(c["args"]["w2s"]), idx // 4, vec_width=1, dtype=T.i32)
-    )
-    return (w >> ((idx % 4) * 8)) & 0xFF
+def w2_scale_words(r_s, e, rgd, lane):
+    """The dwords of w2's codes (``e8m0_shuffle``, 16 a row) for row e 3584 +
+    rgd 16 + lane % 16: steps 0 and 1, then 2, each step's code at byte
+    (st % 2) 2 once shifted by rgd % 2's byte (``scale_index`` unrolled)."""
+    at = (e * (LAT // 32) + rgd // 2) * 128 + lane
+    return [
+        fx.Int32(bo.buffer_load(r_s, at + 64 * h, vec_width=1, dtype=T.i32))
+        >> ((rgd % 2) * 8)
+        for h in range(2)
+    ]
 
 
 def poll_inter(c, pick, kb):
@@ -1277,7 +1273,7 @@ def poll_inter(c, pick, kb):
 
 
 def down_loads(c, rgd, nu, b0):
-    """The w2 tiles and scale codes of a wave's batch from slot b0 (slots b0,
+    """The w2 tiles and scale words of a wave's batch from slot b0 (slots b0,
     b0 + 8, ...; past |U| the last slot's): flat, ``stage_down`` unpacks."""
     lane = c["lane"]
     r_w = rsrc(c["args"]["w2"])
@@ -1289,11 +1285,8 @@ def down_loads(c, rgd, nu, b0):
         for j in range(DOWN_BATCH)
         for st in range(W2_STEPS)
     ]
-    sa = [
-        w2_scale(c, es[j], rgd, st, lane)
-        for j in range(DOWN_BATCH)
-        for st in range(W2_STEPS)
-    ]
+    r_s = rsrc(c["args"]["w2s"])
+    sa = [w for j in range(DOWN_BATCH) for w in w2_scale_words(r_s, es[j], rgd, lane)]
     return av + sa
 
 
@@ -1310,7 +1303,7 @@ def stage_down(c, rgd, nu, ops0):
     rt = c["rt"]
     t = fx.min(lane % 16, s - 1)
     kb = lane // 16
-    nbs = DOWN_BATCH * W2_STEPS
+    nbs = DOWN_BATCH * W2_STEPS  # then 2 scale words an expert
     b0 = wave
     ops = ops0
     while b0 < nu:
@@ -1332,20 +1325,16 @@ def stage_down(c, rgd, nu, ops0):
                         result_type=fx.Vector.make_type(4, fx.Int32),
                     )
                 )
-                scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
-                bw = fx.Vector.from_elements(
-                    [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
-                )
-                sb = picked.select(scode, fx.Int32(UNIT_SCALE))
+                sb = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
                 acc = mfma_scaled(
                     ops[j * W2_STEPS + st],
                     bw,
                     acc,
-                    ops[nbs + j * W2_STEPS + st],
+                    ops[nbs + j * 2 + st // 2],
                     sb,
                     FP4,
                     FP4,
-                    0,
+                    (st % 2) * 2,
                     0,
                 )
             # lane: rows 4 (lane / 16) + i of token lane % 16
@@ -1427,9 +1416,10 @@ def load_h(c):
 
 
 @flyc.jit
-def stage_sdown(c, j, ops):
+def stage_sdown(c, j, ops, final=False):
     """Shared down rows 16 j .. (K 768) against h in LDS (``load_h``): bf16
-    partial -> SHP (this rank's up columns) or every rank's FINAL."""
+    partial -> SHP (this rank's up columns) or every rank's FINAL. ``final``:
+    j is known not this rank's, so no SHRDY (and no wait for the stores)."""
     sent_final = c.get("sent_final", False)
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     hrow = SI + gemv.LDS_PAD
@@ -1457,13 +1447,14 @@ def stage_sdown(c, j, ops):
             )
         else:
             put_final(c, j * ROWS + 2 * rp, tt, v0, v1, sent_final)
-    publish(
-        c["put"],
-        c["shrdy"],
-        fx.max(fx.min(j - lo, UP_TASKS - 1), 0),
-        fx.Int32(1),
-        (tid == 0) & mine,
-    )
+    if const_expr(not final):
+        publish(
+            c["put"],
+            c["shrdy"],
+            fx.max(fx.min(j - lo, UP_TASKS - 1), 0),
+            fx.Int32(1),
+            (tid == 0) & mine,
+        )
     gpu.barrier()
 
 
@@ -1503,17 +1494,29 @@ def run_sdown_first(c, bid, w_sd):
 
 
 @flyc.jit
-def run_sdown_rest(c, bid, w_sd):
+def run_sdown_rest(c, bid, w_sd, h_from=BLOCKS):
     """The other 392 shared-down tasks (only the final reduce waits on them), on
     the CTAs past lnorm / up's (84 ..), after their down: off the latent-norm ->
-    up critical path."""
+    up critical path. A task's weights are in flight under the one before;
+    CTAs from ``h_from`` already hold h."""
     r0 = LN0 + LN_TASKS  # 84: past the lnorm / up CTAs
     if bid >= r0:
-        load_h(c)
         lo = c["rank"] * UP_TASKS
-        for k in range(UP_TASKS + bid - r0, SD_TASKS, BLOCKS - r0):
-            j = (k + lo) % SD_TASKS
-            stage_sdown(c, j, gemv.loads(c["lane"], c["wave"], w_sd, j * ROWS, SI))
+        k = UP_TASKS + bid - r0
+        ops = gemv.loads(c["lane"], c["wave"], w_sd, (k + lo) % SD_TASKS * ROWS, SI)
+        if bid < h_from:
+            load_h(c)
+        while k < SD_TASKS:
+            nxt = k + BLOCKS - r0
+            jn = (fx.min(nxt, SD_TASKS - 1) + lo) % SD_TASKS
+            # past the last task: a 0-byte buffer, the loads touch no memory
+            nb = uniform(
+                (nxt < SD_TASKS).select(fx.Int32(SD_TASKS * ROWS * SI * 2), fx.Int32(0))
+            )
+            ops_n = gemv.loads(c["lane"], c["wave"], w_sd, jn * ROWS, SI, nbytes=nb)
+            stage_sdown(c, (k + lo) % SD_TASKS, ops, final=True)
+            k = nxt
+            ops = ops_n
 
 
 # ---------------------------------------------------------------- lnorm / up / reduce

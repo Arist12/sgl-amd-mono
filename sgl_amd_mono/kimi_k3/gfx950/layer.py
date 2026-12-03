@@ -586,7 +586,7 @@ def build(key: K2Build):
                 stamp(on, tls, tid, 16)
             if const_expr(key.opt & OPT_SDOWN_FIRST):
                 k2b.run_sdown_first(c, bid, w_sd)
-                k2b.run_sdown_rest(c, bid, w_sd)
+                k2b.run_sdown_rest(c, bid, w_sd, k2b.DOWN_TASKS)
             else:
                 k2b.run_sdown_rest(c, bid, w_sd)
                 k2b.run_sdown(c, bid, w_sd)
